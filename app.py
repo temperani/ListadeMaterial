@@ -1,8 +1,9 @@
-import csv
 import re
 import sqlite3
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+from openpyxl import Workbook
 
 from database import connect
 
@@ -42,13 +43,23 @@ class Application(tk.Tk):
             """
         )
         self.mnemonico_mode = "Instalar"
+        self.point_operation_summary = {}
         self.create_widgets()
         self.load_categories()
         self.search()
 
     def create_widgets(self):
-        toolbar = ttk.Frame(self, padding=10)
-        toolbar.pack(fill="x")
+        tabs = ttk.Notebook(self)
+        tabs.pack(fill="both", expand=True)
+        self.tabs = tabs
+        old_tab = ttk.Frame(tabs)
+        new_tab = ttk.Frame(tabs)
+        tabs.add(old_tab, text="Versão anterior")
+        tabs.add(new_tab, text="Nova versão")
+        self.old_tab = old_tab
+        self.new_tab = new_tab
+
+        toolbar = ttk.Frame(old_tab, padding=10)
 
         ttk.Label(toolbar, text="Pesquisar:").pack(side="left")
         self.search_entry = ttk.Entry(toolbar, width=35)
@@ -71,15 +82,150 @@ class Application(tk.Tk):
         self.category_combo.pack(side="left", padx=5)
         self.category_combo.bind("<<ComboboxSelected>>", lambda _event: self.search())
 
-        ttk.Button(toolbar, text="Exportar CSV", command=self.export_csv).pack(
+        ttk.Button(toolbar, text="Exportar Excel", command=self.export_excel).pack(
             side="right"
         )
         ttk.Button(toolbar, text="Ajuda", command=self.show_help).pack(
             side="right", padx=(0, 5)
         )
 
-        main_paned = ttk.Panedwindow(self, orient="vertical")
-        main_paned.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        point_frame = ttk.LabelFrame(new_tab, text="Substituição no ponto de trabalho", padding=8)
+
+        self.point_vars = {}
+        self.point_widgets = {}
+
+        point_container = ttk.Frame(point_frame)
+        point_container.pack(fill="x", pady=(0, 8))
+        ttk.Label(point_container, text="Ponto de Trabalho").pack(anchor="w")
+        point_poste_var = tk.StringVar()
+        self.point_vars["point_poste"] = point_poste_var
+        point_poste_widget = ttk.Entry(point_container, textvariable=point_poste_var, width=24)
+        point_poste_widget.pack(anchor="w")
+        self.point_widgets["point_poste"] = point_poste_widget
+
+        self.install_var = tk.BooleanVar(value=False)
+        self.remove_var = tk.BooleanVar(value=False)
+
+        def create_operation_fields(operation, prefix):
+            section = ttk.Frame(point_frame)
+            section.pack(fill="x", pady=(4, 8))
+            header = ttk.Frame(section)
+            header.pack(fill="x")
+            variable = self.remove_var if operation == "Retirar" else self.install_var
+            ttk.Checkbutton(
+                header,
+                text=f"{operation}:",
+                variable=variable,
+            ).pack(side="left")
+
+            fields_frame = ttk.Frame(section)
+            fields_frame.pack(fill="x", pady=(4, 0))
+            for column, (label, suffix) in enumerate((
+                ("Tipo do Poste", "pole_type"),
+                ("Estrutura Primária", "primary"),
+                ("Estrutura Secundária", "secondary"),
+            )):
+                name = f"{prefix}_{suffix}"
+                container = ttk.Frame(fields_frame)
+                container.grid(row=0, column=column, padx=(0, 8), sticky="ew")
+                fields_frame.columnconfigure(column, weight=1)
+                ttk.Label(container, text=label).pack(anchor="w")
+                var = tk.StringVar()
+                self.point_vars[name] = var
+                widget = ttk.Combobox(container, textvariable=var, state="normal")
+                widget.pack(fill="x")
+                self.point_widgets[name] = widget
+
+        fields_frame = ttk.Frame(point_frame)
+        fields_frame.pack(fill="x", pady=(4, 0))
+        for column, (label, suffix) in enumerate((
+            ("Tipo do Poste", "pole_type"),
+            ("Estrutura Primária", "primary"),
+            ("Estrutura Secundária", "secondary"),
+        )):
+            container = ttk.Frame(fields_frame)
+            container.grid(row=0, column=column, padx=(0, 8), sticky="ew")
+            fields_frame.columnconfigure(column, weight=1)
+            ttk.Label(container, text=label).pack(anchor="w")
+            var = tk.StringVar()
+            name = f"point_{suffix}"
+            self.point_vars[name] = var
+            widget = ttk.Combobox(container, textvariable=var, state="normal")
+            widget.pack(fill="x")
+            self.point_widgets[name] = widget
+
+        actions = ttk.Frame(point_frame)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Checkbutton(actions, text="Instalar", variable=self.install_var).pack(side="left")
+        ttk.Checkbutton(actions, text="Retirar", variable=self.remove_var).pack(
+            side="left", padx=(10, 0)
+        )
+        ttk.Button(
+            actions,
+            text="Carregar seleção",
+            command=self.load_selected_point_operations,
+        ).pack(side="right")
+
+        for column in range(4):
+            point_frame.columnconfigure(column, weight=1)
+
+        new_temp_frame = ttk.Frame(new_tab)
+        new_temp_buttons = ttk.Frame(new_temp_frame)
+        new_temp_buttons.pack(side="top", fill="x", pady=(0, 5))
+        ttk.Button(
+            new_temp_buttons,
+            text="Remover selecionado",
+            command=self.remove_temp_item,
+        ).pack(side="right", padx=(5, 0))
+        ttk.Button(
+            new_temp_buttons,
+            text="Limpar lista",
+            command=self.clear_temp_items,
+        ).pack(side="right")
+        ttk.Button(
+            new_temp_buttons,
+            text="Reaproveitar",
+            command=self.calculate_reaproveitamento,
+        ).pack(side="right", padx=(0, 5))
+        ttk.Button(
+            new_temp_buttons,
+            text="Exportar Excel",
+            command=self.export_excel,
+        ).pack(side="right", padx=(0, 5))
+        self.new_temp_count_label = ttk.Label(new_temp_buttons, text="0 itens")
+        self.new_temp_count_label.pack(side="right", padx=10)
+
+        self.new_temp_tree = ttk.Treeview(
+            new_temp_frame,
+            columns=("poste", "codigo", "descricao", "quantidade", "unidade", "operacao", "reaproveitar"),
+            show="headings",
+        )
+        for column, label, width in (
+            ("poste", "PT", 75),
+            ("codigo", "COD", 70),
+            ("descricao", "Descrição", 430),
+            ("quantidade", "QTD", 70),
+            ("unidade", "UN", 45),
+            ("operacao", "Operação", 85),
+            ("reaproveitar", "Reaproveitar", 85),
+        ):
+            self.new_temp_tree.heading(column, text=label)
+            self.new_temp_tree.column(
+                column,
+                width=width,
+                stretch=column == "descricao",
+            )
+        new_temp_scroll = ttk.Scrollbar(
+            new_temp_frame,
+            orient="vertical",
+            command=self.new_temp_tree.yview,
+        )
+        self.new_temp_tree.configure(yscrollcommand=new_temp_scroll.set)
+        self.new_temp_tree.pack(side="left", fill="both", expand=True)
+        new_temp_scroll.pack(side="right", fill="y")
+        self.new_temp_tree.bind("<Double-1>", self.on_new_temp_double_click)
+
+        main_paned = ttk.Panedwindow(old_tab, orient="vertical")
         self.main_paned = main_paned
 
         top_frame = ttk.Frame(main_paned)
@@ -208,6 +354,11 @@ class Application(tk.Tk):
             text="Limpar lista",
             command=self.clear_temp_items,
         ).pack(fill="x")
+        ttk.Button(
+            button_column,
+            text="Reaproveitar",
+            command=self.calculate_reaproveitamento,
+        ).pack(fill="x", pady=(3, 0))
 
         self.temp_count_label = ttk.Label(temp_buttons, text="0 itens")
         self.temp_count_label.pack(side="right", padx=10)
@@ -224,8 +375,14 @@ class Application(tk.Tk):
         self.item_tree.bind("<Double-1>", self.choose_item_operation)
         self.temp_tree.bind("<Double-1>", self.on_temp_double_click)
 
-        footer = ttk.Frame(self)
-        footer.pack(side="bottom", fill="x")
+        self.point_vars["point_poste"].trace_add(
+            "write",
+            lambda *_args: self.sync_poste_from_point(),
+        )
+        self.poste_entry.bind("<KeyRelease>", lambda _event: self.sync_point_from_poste())
+        self.load_point_structures()
+
+        footer = ttk.Frame(old_tab)
         ttk.Label(
             footer,
             text="Copyright - Eliezer Temperani - C058541 - CEBE - Cemig",
@@ -233,7 +390,259 @@ class Application(tk.Tk):
             padding=(5, 2),
         ).pack(side="right")
 
+        self.point_frame = point_frame
+        self.new_temp_frame = new_temp_frame
+        self.toolbar = toolbar
+        self.footer = footer
+        tabs.bind("<<NotebookTabChanged>>", lambda _event: self.show_selected_tab())
+        self.show_selected_tab()
         self.after(100, self.align_layout)
+
+    def on_new_temp_double_click(self, event=None):
+        self.temp_tree = self.new_temp_tree
+        self.on_temp_double_click(event)
+
+    def show_selected_tab(self):
+        if not hasattr(self, "tabs"):
+            return
+        is_new = self.tabs.index(self.tabs.select()) == 1
+        target = self.new_tab if is_new else self.old_tab
+
+        self.toolbar.pack_forget()
+        self.main_paned.pack_forget()
+        self.footer.pack_forget()
+        self.point_frame.pack_forget()
+        self.new_temp_frame.pack_forget()
+
+        if is_new:
+            self.point_frame.pack(in_=target, fill="x", padx=10, pady=(8, 8))
+            self.new_temp_frame.pack(in_=target, fill="both", expand=True, padx=10, pady=(0, 10))
+            self.temp_tree = self.new_temp_tree
+        else:
+            self.toolbar.pack(in_=target, fill="x")
+            self.main_paned.pack(in_=target, fill="both", expand=True, padx=10, pady=(0, 10))
+            self.footer.pack(in_=target, side="bottom", fill="x")
+            self.temp_tree = getattr(self, "_old_temp_tree", self.temp_tree)
+
+        if not is_new:
+            self._old_temp_tree = self.temp_tree
+
+    def load_point_structures(self):
+        pole_rows = self.connection.execute(
+            "SELECT m.codigo, m.descricao "
+            "FROM mnemonicos m "
+            "JOIN categorias c ON c.id = m.categoria_id "
+            "WHERE c.nome = 'POSTE' "
+            "ORDER BY m.descricao "
+            "LIMIT 5000"
+        ).fetchall()
+        pole_values = [""] + [
+            f"{row['codigo']} - {row['descricao']}" for row in pole_rows
+        ]
+        self.all_pole_values = pole_values
+        pole_field = "point_pole_type"
+        primary_field = "point_primary"
+        secondary_field = "point_secondary"
+        self.point_widgets[pole_field]["values"] = pole_values
+        self.point_widgets[primary_field]["values"] = [""]
+        self.point_widgets[secondary_field]["values"] = [""]
+        self.point_widgets[pole_field].bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self.filter_point_structures("point"),
+        )
+        self.point_widgets[pole_field].bind(
+            "<KeyRelease>",
+            lambda _event: self.filter_pole_choices("point"),
+        )
+        for field in (primary_field, secondary_field):
+            self.point_widgets[field].bind(
+                "<KeyRelease>",
+                lambda _event, f=field: self.filter_point_choice(f),
+            )
+
+    def filter_pole_choices(self, prefix):
+        pole_field = f"{prefix}_pole_type"
+        text = self.point_vars[pole_field].get().strip().lower()
+        all_values = list(self.all_pole_values)
+        filtered = [value for value in all_values if not text or text in value.lower()]
+        self.point_widgets[pole_field]["values"] = filtered
+        exact_matches = [value for value in filtered if value.lower() == text]
+        if exact_matches:
+            self.filter_point_structures(prefix)
+
+    def filter_point_choice(self, field):
+        text = self.point_vars[field].get().strip().lower()
+        prefix = field.rsplit("_", 1)[0]
+        category = "PRIMARIO" if field.endswith("_primary") else "SECUNDARIO"
+        family = self.pole_family(prefix)
+        capacity = self.pole_capacity(prefix)
+        rows = self.connection.execute(
+            "SELECT m.codigo, m.descricao "
+            "FROM mnemonicos m "
+            "JOIN categorias c ON c.id = m.categoria_id "
+            "WHERE c.nome = ? "
+            "ORDER BY m.descricao "
+            "LIMIT 5000",
+            (category,),
+        ).fetchall()
+        values = [""]
+        for row in rows:
+            label = f"{row['codigo']} - {row['descricao']}"
+            description = f" {row['descricao'].upper()} "
+            matches_family = not family or bool(re.search(rf"\b{family}\b", description))
+            matches_capacity = True
+            if capacity:
+                if capacity == "MIL":
+                    matches_capacity = bool(re.search(r"\b(?:MIL|1000)\b", description))
+                else:
+                    matches_capacity = bool(re.search(rf"\b{re.escape(capacity)}\b", description))
+            if matches_family and matches_capacity and (
+                not text or text in label.lower()
+            ):
+                values.append(label)
+        self.point_widgets[field]["values"] = values
+
+    def pole_family(self, prefix):
+        value = self.point_vars[f"{prefix}_pole_type"].get().strip()
+        code = value.split(" - ", 1)[0].upper()
+        if code.startswith("PD") or re.search(r"\bDT\b", value.upper()):
+            return "DT"
+        if code.startswith("PM") or re.search(r"\bMD\b", value.upper()):
+            return "MD"
+        if code.startswith("PC") or re.search(r"\bCC\b", value.upper()):
+            return "CC"
+        return None
+
+    def pole_capacity(self, prefix):
+        value = self.point_vars[f"{prefix}_pole_type"].get().upper()
+        match = re.search(r"(?:-|\s)(\d{2,4})\s*(?:DAN|DAN)", value)
+        if match:
+            capacity = match.group(1)
+            return "MIL" if capacity == "1000" else capacity
+        if re.search(r"\b(?:MIL|1000)\b", value):
+            return "MIL"
+        return None
+
+    def filter_point_structures(self, prefix):
+        family = self.pole_family(prefix)
+        capacity = self.pole_capacity(prefix)
+        primary_field = f"{prefix}_primary"
+        secondary_field = f"{prefix}_secondary"
+        self.point_vars[primary_field].set("")
+        self.point_vars[secondary_field].set("")
+        for field, category in (
+            (primary_field, "PRIMARIO"),
+            (secondary_field, "SECUNDARIO"),
+        ):
+            rows = []
+            if family:
+                rows = self.connection.execute(
+                    "SELECT m.codigo, m.descricao "
+                    "FROM mnemonicos m "
+                    "JOIN categorias c ON c.id = m.categoria_id "
+                    "WHERE c.nome = ? "
+                    "ORDER BY m.descricao "
+                    "LIMIT 5000",
+                    (category,),
+                ).fetchall()
+            values = [""]
+            for row in rows:
+                description = f" {row['descricao'].upper()} "
+                matches_family = re.search(rf"\b{family}\b", description)
+                matches_capacity = True
+                if capacity:
+                    if capacity == "MIL":
+                        matches_capacity = bool(re.search(r"\b(?:MIL|1000)\b", description))
+                    else:
+                        matches_capacity = bool(
+                            re.search(rf"\b{re.escape(capacity)}\b", description)
+                        )
+                if matches_family and matches_capacity:
+                    values.append(f"{row['codigo']} - {row['descricao']}")
+            self.point_widgets[field]["values"] = values
+
+    def sync_poste_from_point(self):
+        if self.point_vars["point_poste"].get() != self.poste_entry.get():
+            self.poste_entry.delete(0, "end")
+            self.poste_entry.insert(0, self.point_vars["point_poste"].get())
+
+    def sync_point_from_poste(self):
+        if self.point_vars["point_poste"].get() != self.poste_entry.get():
+            self.point_vars["point_poste"].set(self.poste_entry.get())
+
+    def point_structure_code(self, field):
+        value = self.point_vars[field].get().strip()
+        return value.split(" - ", 1)[0] if value else None
+
+    def load_selected_point_operations(self):
+        if not self.install_var.get() and not self.remove_var.get():
+            messagebox.showwarning(
+                "Operação",
+                "Selecione Instalar, Retirar ou ambos.",
+            )
+            return
+        poste = self.require_poste()
+        if poste is None:
+            return
+        mnemonicos = []
+        for suffix in ("pole_type", "primary", "secondary"):
+            code = self.point_structure_code(f"point_{suffix}")
+            if code:
+                mnemonicos.append(code)
+        if not mnemonicos:
+            messagebox.showwarning(
+                "Estruturas",
+                "Selecione pelo menos uma estrutura existente para carregar a retirada.",
+            )
+            return
+
+        selected_values = {
+            "pole_type": self.point_vars["point_pole_type"].get().strip(),
+            "primary": self.point_vars["point_primary"].get().strip(),
+            "secondary": self.point_vars["point_secondary"].get().strip(),
+        }
+        operations = []
+        if self.install_var.get():
+            operations.append("Instalar")
+        if self.remove_var.get():
+            operations.append("Retirar")
+        for operation in operations:
+            operation_summary = self.point_operation_summary.setdefault(operation, {})
+            for field, value in selected_values.items():
+                if not value:
+                    continue
+                field_values = operation_summary.setdefault(field, [])
+                if value not in field_values:
+                    field_values.append(value)
+
+        previous_mode = self.mnemonico_mode
+        for operation in operations:
+            self.mnemonico_mode = operation
+            for mnemonic in mnemonicos:
+                rows = self.get_composition_rows(mnemonic)
+                if not rows:
+                    continue
+                cable_quantities = {}
+                for row in rows:
+                    code = normalize_sap_code(row["codigo"])
+                    unit = (row["unidade"] or "").upper()
+                    category = str(row["categoria"]).upper()
+                    if unit in ("M", "KG") and (
+                        "CONDUTOR" in category or "RAMAL" in category
+                    ):
+                        cable_quantities[code] = float(row["quantidade"])
+                self.insert_kit_rows(poste, rows, cable_quantities, mnemonic)
+        self.mnemonico_mode = previous_mode
+        for field in ("point_pole_type", "point_primary", "point_secondary"):
+            self.point_vars[field].set("")
+        for field in ("point_primary", "point_secondary"):
+            self.point_widgets[field]["values"] = [""]
+        self.install_var.set(False)
+        self.remove_var.set(False)
+        messagebox.showinfo(
+            "Operação",
+            "Materiais das estruturas selecionadas foram carregados.",
+        )
 
     def show_help(self):
         help_dialog = tk.Toplevel(self)
@@ -251,6 +660,16 @@ class Application(tk.Tk):
         text.pack(fill="both", expand=True)
 
         help_text = """COMO UTILIZAR O LISTA DE MATERIAIS
+
+        PONTO DE TRABALHO
+        1. Informe o Ponto de Trabalho.
+        2. Selecione o Tipo do Poste. As estruturas primária e secundária serão
+        filtradas conforme o tipo selecionado.
+        Deixe um campo em branco quando não houver substituição desse item.
+        3. Selecione Instalar, Retirar ou ambos e clique em "Carregar seleção".
+        Os materiais das estruturas selecionadas serão adicionados à lista conforme
+        as operações escolhidas.
+        4. Depois, selecione os kits ou materiais que serão instalados no local.
 
 1. IDENTIFIQUE O POSTE
 Preencha o campo Poste com a identificação do local que receberá ou perderá materiais.
@@ -294,7 +713,7 @@ Ao retirar materiais, marque Reaproveitar no item retirado, quando aplicável.
 Os itens reaproveitados não serão incluídos como novos materiais instalados.
 
 9. EXPORTE A LISTA
-Clique em Exportar CSV.
+Clique em Exportar Excel.
 O programa mostra um resumo antes de gerar o arquivo.
 Confirme a exportação e escolha o destino do arquivo CSV.
 
@@ -819,51 +1238,99 @@ OBSERVAÇÕES
         dialog.wait_window()
 
     def refresh_temp_items(self):
-        for item in self.temp_tree.get_children():
-            self.temp_tree.delete(item)
-        self.temp_tree.tag_configure(
-            "categoria",
-            background="#5A5A5A",
-            foreground="white",
-            font=("TkDefaultFont", 9, "bold"),
-        )
         rows = self.temp_connection.execute(
             "SELECT rowid, poste, codigo, descricao, quantidade, unidade, operacao, "
             "categoria, reaproveitar, kit_codigo "
             "FROM lista_temporaria "
             "ORDER BY categoria, poste, descricao, operacao"
         ).fetchall()
-        categories = {}
-        for row in rows:
-            category = row["categoria"]
-            if category not in categories:
-                categories[category] = self.temp_tree.insert(
-                    "",
-                    "end",
-                    iid=f"CATEGORY:{category}",
-                    text=category,
-                    open=True,
-                    tags=("categoria",),
-                    values=("", "", category, "", "", "", ""),
-                )
-            reaproveitar = "Sim" if row["reaproveitar"] == 1 else ""
-            if row["operacao"] != "Retirar":
-                reaproveitar = ""
-            self.temp_tree.insert(
-                categories[category],
-                "end",
-                iid=f"ROW:{row['rowid']}",
-                values=(
-                    row["poste"],
-                    normalize_sap_code(row["codigo"]),
-                    row["descricao"],
-                    f"{row['quantidade']:g}",
-                    row["unidade"] or "",
-                    row["operacao"],
-                    reaproveitar,
-                ),
+        old_temp_tree = getattr(self, "_old_temp_tree", self.temp_tree)
+        for tree, count_label in (
+            (old_temp_tree, self.temp_count_label),
+            (self.new_temp_tree, self.new_temp_count_label),
+        ):
+            for item in tree.get_children():
+                tree.delete(item)
+            tree.tag_configure(
+                "categoria",
+                background="#5A5A5A",
+                foreground="white",
+                font=("TkDefaultFont", 9, "bold"),
             )
-        self.temp_count_label.config(text=f"{len(rows)} itens")
+            tree.tag_configure(
+                "codigo_repetido",
+                background="#FFF2CC",
+                foreground="#7F6000",
+            )
+            code_operations = {}
+            for row in rows:
+                code = normalize_sap_code(row["codigo"])
+                code_operations.setdefault(code, set()).add(row["operacao"])
+            highlighted_codes = {
+                code
+                for code, operations in code_operations.items()
+                if "Instalar" in operations and "Retirar" in operations
+            }
+            categories = {}
+            for row in rows:
+                category = row["categoria"]
+                if category not in categories:
+                    category_summary = self.category_operation_summary(category)
+                    categories[category] = tree.insert(
+                        "",
+                        "end",
+                        iid=f"CATEGORY:{category}",
+                        text=category,
+                        open=True,
+                        tags=("categoria",),
+                        values=("", "", category_summary or category, "", "", "", ""),
+                    )
+                reaproveitar = "Sim" if row["reaproveitar"] == 1 else ""
+                if row["operacao"] != "Retirar":
+                    reaproveitar = ""
+                code = normalize_sap_code(row["codigo"])
+                tree.insert(
+                    categories[category],
+                    "end",
+                    iid=f"ROW:{row['rowid']}",
+                    tags=("codigo_repetido",) if code in highlighted_codes else (),
+                    values=(
+                        row["poste"],
+                        code,
+                        row["descricao"],
+                        f"{row['quantidade']:g}",
+                        row["unidade"] or "",
+                        row["operacao"],
+                        reaproveitar,
+                    ),
+                )
+            count_label.config(text=f"{len(rows)} itens")
+
+    def category_operation_summary(self, category):
+        category_key = {
+            "POSTE": "pole_type",
+            "PRIMARIO": "primary",
+            "SECUNDARIO": "secondary",
+        }.get(category)
+        if not category_key:
+            return ""
+
+        labels = {
+            "pole_type": "Tipo de Poste",
+            "primary": "Estrutura Primária",
+            "secondary": "Estrutura Secundária",
+        }
+        summary_parts = []
+        for operation_name in ("Retirar", "Instalar"):
+            values = self.point_operation_summary.get(operation_name, {}).get(
+                category_key,
+                [],
+            )
+            for value in values:
+                summary_parts.append(
+                    f"{operation_name}: {labels[category_key]}: {value}"
+                )
+        return " | ".join(summary_parts)
 
     def remove_temp_item(self):
         selection = self.temp_tree.selection()
@@ -920,7 +1387,7 @@ OBSERVAÇÕES
         dialog = tk.Toplevel(self)
         dialog.title("Alterar código SAP")
         dialog.transient(self)
-        dialog.geometry("800x520")
+        dialog.geometry("800x580")
         dialog.minsize(650, 400)
         dialog.grab_set()
 
@@ -968,6 +1435,26 @@ OBSERVAÇÕES
         search_entry.bind("<KeyRelease>", search_items)
         search_items()
 
+        permanent_frame = ttk.LabelFrame(
+            dialog,
+            text="Alterar no banco de dados:",
+            padding=(10, 5),
+        )
+        permanent_frame.pack(fill="x", padx=10, pady=(0, 5))
+        permanent_var = tk.StringVar(value="Não")
+        ttk.Radiobutton(
+            permanent_frame,
+            text="SIM",
+            value="Sim",
+            variable=permanent_var,
+        ).pack(side="left", padx=(0, 15))
+        ttk.Radiobutton(
+            permanent_frame,
+            text="NÃO",
+            value="Não",
+            variable=permanent_var,
+        ).pack(side="left")
+
         buttons = ttk.Frame(dialog, padding=10)
         buttons.pack(fill="x")
         selected = {"item": None}
@@ -990,43 +1477,44 @@ OBSERVAÇÕES
             if new_item is None:
                 return
 
-            permanent = False
-            if current["kit_codigo"]:
-                permanent = messagebox.askyesno(
-                    "Substituição permanente",
-                    "Deseja substituir este código também no KIT "
-                    f"{current['kit_codigo']} do banco de dados?",
-                )
+            permanent = permanent_var.get() == "Sim"
 
             if permanent:
-                mnemonico = self.connection.execute(
-                    "SELECT id FROM mnemonicos WHERE codigo = ?",
-                    (current["kit_codigo"],),
-                ).fetchone()
                 old_item = self.connection.execute(
                     "SELECT id FROM itens WHERE codigo = ?",
                     (current["codigo"],),
                 ).fetchone()
-                if mnemonico is not None and old_item is not None:
-                    new_item_id = self.connection.execute(
-                        "SELECT id FROM itens WHERE codigo = ?",
-                        (new_item["codigo"],),
-                    ).fetchone()
-                    if new_item_id is not None:
+                new_item_id = self.connection.execute(
+                    "SELECT id FROM itens WHERE codigo = ?",
+                    (new_item["codigo"],),
+                ).fetchone()
+                if old_item is not None and new_item_id is not None:
+                    old_item_id = old_item["id"]
+                    replacement_item_id = new_item_id["id"]
+                    if old_item_id != replacement_item_id:
                         with self.connection:
-                            self.connection.execute(
-                                "DELETE FROM composicao "
-                                "WHERE mnemonico_id = ? AND item_id = ?",
-                                (mnemonico["id"], new_item_id["id"]),
-                            )
+                            mnemonico_ids = [
+                                row["mnemonico_id"]
+                                for row in self.connection.execute(
+                                    "SELECT mnemonico_id FROM composicao "
+                                    "WHERE item_id = ?",
+                                    (old_item_id,),
+                                ).fetchall()
+                            ]
+                            for mnemonico_id in mnemonico_ids:
+                                self.connection.execute(
+                                    "DELETE FROM composicao "
+                                    "WHERE mnemonico_id = ? AND item_id = ?",
+                                    (mnemonico_id, replacement_item_id),
+                                )
                             self.connection.execute(
                                 "UPDATE composicao SET item_id = ? "
-                                "WHERE mnemonico_id = ? AND item_id = ?",
-                                (
-                                    new_item_id["id"],
-                                    mnemonico["id"],
-                                    old_item["id"],
-                                ),
+                                "WHERE item_id = ?",
+                                (replacement_item_id, old_item_id),
+                            )
+                            self.connection.execute(
+                                "DELETE FROM itens WHERE id = ?",
+                                (old_item_id,),
                             )
 
             self.temp_connection.execute(
@@ -1214,6 +1702,119 @@ OBSERVAÇÕES
         self.temp_connection.commit()
         self.refresh_temp_items()
 
+    def calculate_reaproveitamento(self):
+        rows = self.temp_connection.execute(
+            "SELECT poste, codigo, descricao, quantidade, operacao "
+            "FROM lista_temporaria "
+            "WHERE operacao IN ('Instalar', 'Retirar')"
+        ).fetchall()
+        if not rows:
+            messagebox.showwarning(
+                "Reaproveitamento",
+                "Não há materiais instalados ou retirados para calcular.",
+            )
+            return
+
+        totals = {}
+        descriptions = {}
+        for row in rows:
+            code = normalize_sap_code(row["codigo"])
+            key = (row["poste"], code)
+            totals.setdefault(key, {"Instalar": 0.0, "Retirar": 0.0})
+            totals[key][row["operacao"]] += abs(float(row["quantidade"]))
+            descriptions[key] = row["descricao"]
+
+        calculations = []
+        for (poste, code), quantities in sorted(totals.items()):
+            installed = quantities["Instalar"]
+            removed = quantities["Retirar"]
+            reused = min(installed, removed)
+            returned = max(removed - reused, 0.0)
+            if removed or installed:
+                calculations.append(
+                    (poste, code, descriptions[(poste, code)], removed, reused, returned)
+                )
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Cálculo de reaproveitamento")
+        dialog.transient(self)
+        dialog.geometry("900x520")
+        dialog.minsize(750, 400)
+
+        ttk.Label(
+            dialog,
+            text="Reutilizado = menor quantidade entre retirada e instalação. "
+                 "Devolver = retirada que não será reutilizada.",
+            padding=(10, 10),
+            wraplength=850,
+        ).pack(anchor="w")
+
+        tree = ttk.Treeview(
+            dialog,
+            columns=("poste", "codigo", "descricao", "retirar", "reutilizar", "devolver"),
+            show="headings",
+        )
+        for column, label, width in (
+            ("poste", "Ponto", 90),
+            ("codigo", "Código", 90),
+            ("descricao", "Descrição", 390),
+            ("retirar", "Retirado", 90),
+            ("reutilizar", "Reutilizar", 90),
+            ("devolver", "Devolver", 90),
+        ):
+            tree.heading(column, text=label)
+            tree.column(column, width=width, stretch=column == "descricao")
+        tree.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        for poste, code, description, removed, reused, returned in calculations:
+            tree.insert(
+                "",
+                "end",
+                values=(
+                    poste,
+                    code,
+                    description,
+                    f"{removed:g}",
+                    f"{reused:g}",
+                    f"{returned:g}",
+                ),
+            )
+
+        def apply_reaproveitamento():
+            removal_rows = self.temp_connection.execute(
+                "SELECT rowid, poste, codigo "
+                "FROM lista_temporaria "
+                "WHERE operacao = 'Retirar'"
+            ).fetchall()
+            for (poste, code), quantities in totals.items():
+                reused = min(quantities["Instalar"], quantities["Retirar"])
+                for removal in removal_rows:
+                    if (
+                        removal["poste"] == poste
+                        and normalize_sap_code(removal["codigo"]) == code
+                    ):
+                        self.temp_connection.execute(
+                            "UPDATE lista_temporaria SET reaproveitar = ? "
+                            "WHERE rowid = ?",
+                            (1 if reused > 0 else 0, removal["rowid"]),
+                        )
+            self.temp_connection.commit()
+            self.refresh_temp_items()
+            dialog.destroy()
+            messagebox.showinfo(
+                "Reaproveitamento",
+                "Cálculo concluído e itens reaproveitados marcados.",
+            )
+
+        buttons = ttk.Frame(dialog, padding=(10, 0, 10, 10))
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="Fechar", command=dialog.destroy).pack(side="right")
+        ttk.Button(
+            buttons,
+            text="Aplicar marcação",
+            command=apply_reaproveitamento,
+        ).pack(side="right", padx=(0, 5))
+
     def clear_temp_items(self):
         if not self.temp_connection.execute(
             "SELECT 1 FROM lista_temporaria LIMIT 1"
@@ -1222,9 +1823,10 @@ OBSERVAÇÕES
         if messagebox.askyesno("Limpar lista", "Remover todos os itens temporários?"):
             self.temp_connection.execute("DELETE FROM lista_temporaria")
             self.temp_connection.commit()
+            self.point_operation_summary = {}
             self.refresh_temp_items()
 
-    def export_csv(self):
+    def export_excel(self):
         rows = self.temp_connection.execute(
             "SELECT poste, codigo, descricao, quantidade, unidade, operacao, "
             "categoria, reaproveitar "
@@ -1239,18 +1841,66 @@ OBSERVAÇÕES
             return
 
         reaproveitar_keys = {
-            (row["poste"], row["codigo"])
+            (str(row["poste"]), normalize_sap_code(row["codigo"]))
             for row in rows
             if row["operacao"] == "Retirar" and row["reaproveitar"]
         }
-        export_rows = [
-            row
-            for row in rows
-            if not (
-                row["operacao"] == "Instalar"
-                and (row["poste"], row["codigo"]) in reaproveitar_keys
+
+        grouped = {}
+        for row in rows:
+            key = (str(row["poste"]), normalize_sap_code(row["codigo"]))
+            operation = row["operacao"]
+            if operation not in ("Instalar", "Retirar"):
+                continue
+            group = grouped.setdefault(
+                key,
+                {
+                    "poste": row["poste"],
+                    "codigo": normalize_sap_code(row["codigo"]),
+                    "descricao": row["descricao"],
+                    "unidade": row["unidade"] or "",
+                    "categoria": row["categoria"],
+                    "Instalar": 0.0,
+                    "Retirar": 0.0,
+                },
             )
-        ]
+            group[operation] += abs(float(row["quantidade"]))
+
+        export_rows = []
+        for (poste, code), quantities in grouped.items():
+            metadata = quantities
+            if (poste, code) in reaproveitar_keys:
+                installed = quantities["Instalar"]
+                removed = quantities["Retirar"]
+                balance = installed - removed
+                if balance > 0:
+                    export_rows.append(
+                        {
+                            **metadata,
+                            "quantidade": balance,
+                            "operacao": "Instalar",
+                        }
+                    )
+                elif balance < 0:
+                    export_rows.append(
+                        {
+                            **metadata,
+                            "quantidade": abs(balance),
+                            "operacao": "Retirar",
+                        }
+                    )
+                continue
+
+            for operation in ("Instalar", "Retirar"):
+                quantity = quantities[operation]
+                if quantity > 0:
+                    export_rows.append(
+                        {
+                            **metadata,
+                            "quantidade": quantity,
+                            "operacao": operation,
+                        }
+                    )
 
         summary = "Materiais da lista temporária:\n\n"
         for operation in ("Instalar", "Retirar"):
@@ -1294,7 +1944,7 @@ OBSERVAÇÕES
         ).pack(side="right", padx=5)
         ttk.Button(
             buttons,
-            text="Exportar CSV",
+            text="Exportar Excel",
             command=confirm_export,
         ).pack(side="right", padx=5)
         summary_dialog.wait_window()
@@ -1303,30 +1953,32 @@ OBSERVAÇÕES
 
         path = filedialog.asksaveasfilename(
             title="Exportar lista de materiais",
-            defaultextension=".csv",
-            filetypes=[("CSV", "*.csv")],
+            defaultextension=".xlsx",
+            filetypes=[("Excel", "*.xlsx")],
         )
         if not path:
             return
 
-        with open(path, "w", newline="", encoding="utf-8-sig") as file:
-            writer = csv.writer(file, delimiter=";")
-            writer.writerow(
-                ["Poste", "Codigo", "Descricao", "Quantidade", "Unidade",
-                 "Operacao", "Classificacao"]
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Lista de Materiais"
+        sheet.append(
+            ["Poste", "Codigo", "Descricao", "Quantidade", "Unidade",
+             "Operacao", "Classificacao"]
+        )
+        for row in export_rows:
+            sheet.append(
+                [
+                    row["poste"],
+                    row["codigo"],
+                    row["descricao"],
+                    float(row["quantidade"]),
+                    row["unidade"],
+                    row["operacao"],
+                    row["categoria"],
+                ]
             )
-            for row in rows:
-                writer.writerow(
-                    [
-                        row["poste"],
-                        normalize_sap_code(row["codigo"]),
-                        row["descricao"],
-                        f"{row['quantidade']:g}",
-                        row["unidade"] or "",
-                        row["operacao"],
-                        row["categoria"],
-                    ]
-                )
+        workbook.save(path)
         messagebox.showinfo("Exportar", "Lista temporária exportada com sucesso.")
 
     def destroy(self):
